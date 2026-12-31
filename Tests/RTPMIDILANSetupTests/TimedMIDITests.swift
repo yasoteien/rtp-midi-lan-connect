@@ -6,8 +6,25 @@ final class TimedMIDITests: XCTestCase {
         let clock = RTPMIDIClock(startNanoseconds: 1_000_000_000, numerator: 125, denominator: 3)
         XCTAssertEqual(clock.timestamp(hostTime: 30_000_000, nowNanoseconds: 1_100_000_000), 3_500)
         XCTAssertEqual(clock.timestamp(hostTime: 0, nowNanoseconds: 1_100_000_000), 2_000)
-        XCTAssertEqual(clock.timestamp(hostTime: 24_000_000, nowNanoseconds: 1_100_000_000), 2_000)
+        // 100ms遅れて受け取った音は、余裕を使い切って「今」鳴らす。
+        XCTAssertEqual(clock.timestamp(hostTime: 24_000_000, nowNanoseconds: 1_100_000_000), 1_000)
         XCTAssertEqual(clock.timestamp(hostTime: 0, nowNanoseconds: 1_100_000_000, latencyTicks: 0), 1_000)
+    }
+
+    func testHeldMIDIIsReleasedEarlyAndInOrder() {
+        var held = HeldMIDI()
+        held.add([1], timestamp: 1, due: 1_000_000_000)
+        held.add([2], timestamp: 2, due: 1_000_000_000)
+        held.add([3], timestamp: 3, due: 5_000_000_000)
+        held.add([4], timestamp: 0, due: 0) // 「今すぐ」は、先の予約を待たない
+        XCTAssertEqual(held.release(now: 700_000_000).map(\.bytes), [[4]])
+        XCTAssertEqual(held.nextRelease, 770_000_000)
+        XCTAssertEqual(held.release(now: 770_000_000).map(\.bytes), [[1], [2]])
+        XCTAssertEqual(held.nextRelease, 4_770_000_000)
+        held.removeAll()
+        XCTAssertNil(held.nextRelease)
+        let clock = RTPMIDIClock(startNanoseconds: 0, numerator: 125, denominator: 3)
+        XCTAssertEqual(clock.nanoseconds(hostTime: .max), .max)
     }
 
     func testFullWidthConversionAndRTPWrap() {
@@ -36,7 +53,18 @@ final class TimedMIDITests: XCTestCase {
         XCTAssertEqual(packets.map(\.timestamp), [10, 20, 10])
         XCTAssertEqual(packets[0].bytes, [0x90, 60, 100, 0, 0xC0, 1])
         let clock = RTPMIDIClock(startNanoseconds: 0, numerator: 1, denominator: 1)
-        XCTAssertEqual(clock.timestamp(hostTime: drained[0].timestamp, nowNanoseconds: 100_000), 1_001)
+        XCTAssertEqual(clock.timestamp(hostTime: drained[0].timestamp, nowNanoseconds: 100_000), 1_000)
+    }
+
+    /// Macが詰まって受け取りが遅れても、余裕の範囲なら鳴らす時刻は変わらない。
+    func testLateDeliveryDoesNotDelayTheNote() {
+        let clock = RTPMIDIClock(startNanoseconds: 0, numerator: 1, denominator: 1)
+        let host: UInt64 = 5_000_000_000
+        for late: UInt64 in [0, 50_000, 30_000_000, 99_000_000] {
+            XCTAssertEqual(clock.timestamp(hostTime: host, nowNanoseconds: host + late), 51_000)
+        }
+        // 余裕を超えた分だけ遅れる。
+        XCTAssertEqual(clock.timestamp(hostTime: host, nowNanoseconds: host + 150_000_000), 51_500)
     }
 
     func testPendingLimit() {

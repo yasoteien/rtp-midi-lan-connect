@@ -1,3 +1,5 @@
+import CoreAudio
+import CoreMIDI
 import Darwin
 import XCTest
 @testable import RTPMIDILANSetup
@@ -37,6 +39,67 @@ final class ConnectionLifetimeTests: XCTestCase {
             connection = nil
             XCTAssertNotNil(receive(control, command: "BY"))
         }
+    }
+
+    /// 先の予約は早めに送られ、後から来た「今すぐ」の消音は、先に送った音を追い越さない。
+    func testScheduledNotesLeaveEarlyAndSilenceDoesNotOvertake() throws {
+        let (control, data, port) = try receiverSockets()
+        defer { close(control); close(data) }
+        let connection = RTPMIDILANConnection(
+            slot: .a,
+            service: NetworkMIDIService(id: "t", name: "t \(port)", host: "127.0.0.1", port: port, domain: "local.")
+        )
+        connection.connect()
+        defer { connection.stopAndWait() }
+        for socket in [control, data] {
+            let (invitation, sender) = try XCTUnwrap(receive(socket, command: "IN"))
+            answer(socket, invitation, to: sender)
+        }
+        XCTAssertNotNil(receive(data, command: "CK"))
+
+        var output = MIDIPortRef()
+        XCTAssertEqual(MIDIOutputPortCreate(try SharedMIDIClient.shared.open(), "test" as CFString, &output), noErr)
+        defer { MIDIPortDispose(output) }
+        let destination = try XCTUnwrap((0..<MIDIGetNumberOfDestinations()).map(MIDIGetDestination).first {
+            var name: Unmanaged<CFString>?
+            MIDIObjectGetStringProperty($0, kMIDIPropertyName, &name)
+            return (name?.takeRetainedValue() as String?)?.hasSuffix("t \(port)") == true
+        })
+        func send(_ bytes: [UInt8], after milliseconds: Double?) {
+            var list = MIDIPacketList()
+            let first = MIDIPacketListInit(&list)
+            let time = milliseconds.map { mach_absolute_time() + AudioConvertNanosToHostTime(UInt64($0 * 1e6)) } ?? 0
+            _ = MIDIPacketListAdd(&list, MemoryLayout<MIDIPacketList>.size, first, time, bytes.count, bytes)
+            XCTAssertEqual(MIDISend(output, destination, &list), noErr)
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        send([0x90, 60, 100], after: 300)
+        let note = try XCTUnwrap(receiveMIDI(data))
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        XCTAssertEqual(elapsed, 70, accuracy: 40, "300ms先の音は、230ms前に送られる")
+        send([0xB0, 120, 0], after: nil)
+        let silence = try XCTUnwrap(receiveMIDI(data))
+        XCTAssertEqual(silence.list, [0xB0, 120, 0])
+        XCTAssertGreaterThanOrEqual(silence.timestamp, note.timestamp)
+
+        // まだ送っていない音は、停止の消音の後に鳴り始めてはいけない（止める命令がもう来ない）。
+        send([0x91, 64, 100], after: 320)
+        send([0x92, 67, 100], after: 320)
+        send([0xB1, 64, 0, 0xB1, 123, 0, 0xB1, 120, 0], after: 0)
+        XCTAssertEqual(try XCTUnwrap(receiveMIDI(data)).list.first, 0xB1)
+        // 消音していないチャンネルの音は残る。
+        XCTAssertEqual(try XCTUnwrap(receiveMIDI(data)).list, [0x92, 67, 100])
+    }
+
+    private func receiveMIDI(_ socket: Int32) -> (timestamp: UInt32, list: [UInt8])? {
+        for _ in 0..<20 {
+            var bytes = [UInt8](repeating: 0, count: 1500)
+            let count = recv(socket, &bytes, bytes.count, 0)
+            guard count > 13 else { return nil }
+            guard bytes[0] == 0x80, bytes[1] & 0x7F == 0x61 else { continue }
+            return (bytes[4..<8].reduce(0) { $0 << 8 | UInt32($1) }, Array(bytes[13..<count]))
+        }
+        return nil
     }
 
     private func receiverSockets() throws -> (Int32, Int32, Int) {

@@ -64,6 +64,9 @@ final class RTPMIDILANConnection: @unchecked Sendable {
     private var dataConfirmed = false
     private var sequence = UInt16.random(in: 0...UInt16.max)
     private var pendingMIDI = PendingMIDI()
+    private var heldMIDI = HeldMIDI()
+    private var heldTimer: DispatchSourceTimer?
+    private var lastTimestamp: UInt32?
     private var midiDecoder = MIDIMessageStreamDecoder()
     private var stopping = false
     private var lastHeard = DispatchTime.now()
@@ -81,6 +84,7 @@ final class RTPMIDILANConnection: @unchecked Sendable {
     deinit {
         handshakeTimer?.cancel()
         keepAliveTimer?.cancel()
+        heldTimer?.cancel()
         controlConnection?.cancel()
         dataConnection?.cancel()
     }
@@ -113,6 +117,7 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         controlConfirmed = false
         dataConfirmed = false
         pendingMIDI.removeAll()
+        clearHeldMIDI()
         midiDecoder.reset()
         updateState(.connecting)
 
@@ -124,7 +129,12 @@ final class RTPMIDILANConnection: @unchecked Sendable {
                         guard let self else {
                             return
                         }
-                        self.sendMIDI(self.midiDecoder.append(bytes, timestamp: timestamp))
+                        let due = self.clock.nanoseconds(hostTime: timestamp)
+                        if due <= DispatchTime.now().uptimeNanoseconds {
+                            self.heldMIDI.discard(channels: HeldMIDI.silencedChannels(bytes))
+                        }
+                        self.heldMIDI.add(bytes, timestamp: timestamp, due: due)
+                        self.releaseHeldMIDI()
                     }
                 }
             )
@@ -352,6 +362,33 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         timer.resume()
     }
 
+    private func releaseHeldMIDI() {
+        guard !stopping else {
+            return
+        }
+        for item in heldMIDI.release(now: DispatchTime.now().uptimeNanoseconds) {
+            sendMIDI(midiDecoder.append(item.bytes, timestamp: item.timestamp))
+        }
+        guard let next = heldMIDI.nextRelease else {
+            return
+        }
+        if heldTimer == nil {
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            timer.setEventHandler { [weak self] in self?.releaseHeldMIDI() }
+            heldTimer = timer
+            timer.schedule(deadline: DispatchTime(uptimeNanoseconds: next), leeway: .milliseconds(1))
+            timer.resume()
+        } else {
+            heldTimer?.schedule(deadline: DispatchTime(uptimeNanoseconds: next), leeway: .milliseconds(1))
+        }
+    }
+
+    private func clearHeldMIDI() {
+        heldTimer?.cancel()
+        heldTimer = nil
+        heldMIDI.removeAll()
+    }
+
     private func sendMIDI(_ messages: [TimedMIDIMessage]) {
         guard !messages.isEmpty, !stopping else {
             return
@@ -382,9 +419,15 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         guard !midi.isEmpty else {
             return
         }
+        var due = clock.timestamp(hostTime: timestamp, nowNanoseconds: DispatchTime.now().uptimeNanoseconds)
+        // 停止の消音が、先に送った音を追い越すと鳴り残る。送った順に鳴るよう、時刻を戻さない。
+        if let last = lastTimestamp, Int32(bitPattern: due &- last) < 0 {
+            due = last
+        }
+        lastTimestamp = due
         let packet = RTPMIDICodec.dataPacket(
             sequence: sequence,
-            timestamp: clock.timestamp(hostTime: timestamp, nowNanoseconds: DispatchTime.now().uptimeNanoseconds),
+            timestamp: due,
             ssrc: localSSRC,
             midi: midi
         )
@@ -422,6 +465,7 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         dataConnection = nil
         virtualDestination = nil
         pendingMIDI.removeAll()
+        clearHeldMIDI()
         midiDecoder.reset()
         updateState(.failed(message))
     }
@@ -451,6 +495,7 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         dataConnection = nil
         virtualDestination = nil
         pendingMIDI.removeAll()
+        clearHeldMIDI()
         midiDecoder.reset()
         controlConfirmed = false
         dataConfirmed = false

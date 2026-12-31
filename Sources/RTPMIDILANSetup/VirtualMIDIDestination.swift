@@ -61,6 +61,10 @@ final class VirtualMIDIDestination {
             throw VirtualMIDIDestinationError.destinationCreationFailed(status)
         }
         endpoint = created
+        // 0だと、Core MIDIは予約の時刻ちょうどまで渡さない。失敗しても、余裕が減るだけで音は出る。
+        _ = MIDIObjectSetIntegerProperty(
+            created, kMIDIPropertyAdvanceScheduleTimeMuSec, Int32(HeldMIDI.leadNanoseconds / 1000)
+        )
     }
 
     deinit {
