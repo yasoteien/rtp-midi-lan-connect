@@ -1,62 +1,70 @@
 import CoreMIDI
 import Foundation
 
-enum VirtualMIDIDestinationError: Error, CustomStringConvertible {
+enum VirtualMIDIDestinationError: LocalizedError {
     case clientCreationFailed(OSStatus)
     case destinationCreationFailed(OSStatus)
 
-    var description: String {
+    var errorDescription: String? {
         switch self {
         case let .clientCreationFailed(status):
-            "MacのMIDI機能を使用できません（エラーコード: \(status)）"
+            "MacのMIDI機能を使用できません。アプリを再起動してください（エラーコード: \(status)）"
         case let .destinationCreationFailed(status):
-            "MIDI出力先を作成できません（エラーコード: \(status)）"
+            "仮想MIDI出力ポートを作成できません。アプリを再起動してください（エラーコード: \(status)）"
         }
+    }
+}
+
+/// アプリの起動中ずっと持ち続けるCore MIDIクライアント。
+///
+/// Macの MIDIServer は、使うアプリがなくなると数秒で終了する。一度つながりが切れると、
+/// 同じプロセスではCore MIDIを使えないまま（-2）になり、作り直しても MIDIRestart でも戻らない。
+/// 出力先を消すたびに破棄すると、A・Bを両方切断した後に接続できなくなるので、1つを持ち続ける。
+final class SharedMIDIClient: @unchecked Sendable {
+    static let shared = SharedMIDIClient()
+
+    private let lock = NSLock()
+    private var client = MIDIClientRef()
+
+    /// アプリの起動時に呼び、MIDIServer とのつながりを確保する。
+    func open() throws -> MIDIClientRef {
+        lock.lock()
+        defer { lock.unlock() }
+        if client == 0 {
+            let status = MIDIClientCreate("RTP-MIDI LAN接続" as CFString, nil, nil, &client)
+            guard status == noErr else {
+                client = 0
+                throw VirtualMIDIDestinationError.clientCreationFailed(status)
+            }
+        }
+        return client
     }
 }
 
 /// 音楽アプリなど、ほかのCore MIDIクライアントが送るMIDIを受け取る仮想出力先。
 final class VirtualMIDIDestination {
-    private let client: MIDIClientRef
     private let endpoint: MIDIEndpointRef
 
     init(
         name: String,
         receive: @escaping (_ bytes: [UInt8], _ timeStamp: UInt64) -> Void
     ) throws {
-        var createdClient = MIDIClientRef()
-        let clientStatus = MIDIClientCreate(
-            "RTP-MIDI LAN接続" as CFString,
-            nil,
-            nil,
-            &createdClient
-        )
-        guard clientStatus == noErr else {
-            throw VirtualMIDIDestinationError.clientCreationFailed(clientStatus)
-        }
-
-        var createdEndpoint = MIDIEndpointRef()
-        let readBlock: MIDIReadBlock = { packetList, _ in
+        var created = MIDIEndpointRef()
+        let status = MIDIDestinationCreateWithBlock(
+            try SharedMIDIClient.shared.open(),
+            name as CFString,
+            &created
+        ) { packetList, _ in
             MIDI1PacketListReader.read(packetList, receive: receive)
         }
-        let destinationStatus = MIDIDestinationCreateWithBlock(
-            createdClient,
-            name as CFString,
-            &createdEndpoint,
-            readBlock
-        )
-        guard destinationStatus == noErr else {
-            MIDIClientDispose(createdClient)
-            throw VirtualMIDIDestinationError.destinationCreationFailed(destinationStatus)
+        guard status == noErr else {
+            throw VirtualMIDIDestinationError.destinationCreationFailed(status)
         }
-
-        client = createdClient
-        endpoint = createdEndpoint
+        endpoint = created
     }
 
     deinit {
         _ = MIDIEndpointDispose(endpoint)
-        _ = MIDIClientDispose(client)
     }
 }
 

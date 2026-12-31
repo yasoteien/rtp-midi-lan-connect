@@ -17,6 +17,8 @@ final class SetupModel: ObservableObject {
     private var searchTimeout: Task<Void, Never>?
 
     init() {
+        // 失敗した時は、接続の時に画面へ出す。
+        _ = try? SharedMIDIClient.shared.open()
         browser.onUpdate = { [weak self] services in
             Task { @MainActor in
                 self?.services = services
@@ -144,12 +146,21 @@ final class SetupModel: ObservableObject {
 struct ContentView: View {
     @ObservedObject var model: SetupModel
 
+    private let appVersion = Bundle.main.object(
+        forInfoDictionaryKey: "CFBundleShortVersionString"
+    ) as? String ?? "不明"
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("RTP-MIDI LAN接続")
-                        .font(.title2.weight(.semibold))
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("RTP-MIDI LAN接続")
+                            .font(.title2.weight(.semibold))
+                        Text("バージョン \(appVersion)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("ネットワーク上のMIDI機器を、このMacのMIDI出力として使えるようにします")
                         .foregroundStyle(.secondary)
                         .font(.callout)
@@ -248,6 +259,21 @@ private struct SlotConnectionRow: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            controls
+            if case let .failed(message) = state {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(stateColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var controls: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Port \(slot.rawValue)")
@@ -292,8 +318,6 @@ private struct SlotConnectionRow: View {
             }
             .disabled(isButtonDisabled)
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var buttonTitle: String {

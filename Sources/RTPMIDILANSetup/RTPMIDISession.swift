@@ -30,8 +30,8 @@ enum MIDISlotConnectionState: Equatable, Sendable {
             "接続中…"
         case .connected:
             "接続済み"
-        case let .failed(message):
-            "エラー: \(message)"
+        case .failed:
+            "エラー"
         }
     }
 }
@@ -79,7 +79,10 @@ final class RTPMIDILANConnection: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        handshakeTimer?.cancel()
+        keepAliveTimer?.cancel()
+        controlConnection?.cancel()
+        dataConnection?.cancel()
     }
 
     func connect() {
@@ -88,9 +91,10 @@ final class RTPMIDILANConnection: @unchecked Sendable {
         }
     }
 
+    /// 呼んだ側がすぐ手放しても、切断の知らせを送るまで自分を残す。
     func stop() {
-        queue.async { [weak self] in
-            self?.stopOnQueue(report: true)
+        queue.async {
+            self.stopOnQueue(report: true)
         }
     }
 
