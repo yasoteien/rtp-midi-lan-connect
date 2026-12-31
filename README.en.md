@@ -6,6 +6,7 @@ A small macOS app that makes MIDI devices on your network available as MIDI outp
 - Two destinations, A and B, appear as separate MIDI outputs in your music app.
 - Everything is played with a fixed delay of 0.1 seconds, so that uneven Wi-Fi delays do not disturb the tempo.
 - Notes that a player schedules ahead are sent up to 0.23 seconds early, so Wi-Fi gaps of up to about 0.33 seconds do not delay them. Stopping can take up to about 0.35 seconds.
+- In Retro MIDI Player, songs (RMP files) that contain audio such as vocals play with the MIDI part about 0.1 seconds behind the audio. For these songs, connect the MIDI sound module directly to the Mac.
 
 The app is not notarized by Apple. The first time you open it, macOS blocks it. Open System Settings > Privacy & Security, scroll down and click "Open Anyway". When asked, allow it to find devices on your local network.
 
